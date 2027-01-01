@@ -48,7 +48,7 @@ inline constexpr std::array<Entry, Count> kEntries{{
     {"5262", "BB_BP5262", true, 0},
     {"5348", "BB_BP5348", true, 1},
     {"reconv", "BB_BP_RECONV", false, 2},
-    {"5264", "BB_BP5264", false, 4},
+    {"5264", "BB_BP5264", true, 4},
 }};
 
 namespace Detail {

@@ -23,17 +23,19 @@ bool LdsOrdering() {
     return on;
 }
 void LdsFence(EmitContext& ctx) {
-    if (!LdsOrdering()) {
+    if (!LdsOrdering() || ctx.lds_fence_active) {
         return;
     }
     const auto semantics =
         spv::MemorySemanticsMask::AcquireRelease | spv::MemorySemanticsMask::WorkgroupMemory;
     ctx.OpMemoryBarrier(ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup)),
                         ctx.ConstU32(static_cast<u32>(semantics)));
+    ctx.lds_fence_active = true;
 }
 } // namespace
 
 Id EmitLoadSharedU16(EmitContext& ctx, Id offset) {
+    ctx.lds_fence_active = false;
     const Id shift_id{ctx.ConstU32(1U)};
     const Id index{ctx.OpShiftRightLogical(ctx.U32[1], offset, shift_id)};
     const Id pointer = ctx.EmitSharedMemoryAccess(ctx.shared_u16, ctx.shared_memory_u16, index);
@@ -41,6 +43,7 @@ Id EmitLoadSharedU16(EmitContext& ctx, Id offset) {
 }
 
 Id EmitLoadSharedU32(EmitContext& ctx, Id offset) {
+    ctx.lds_fence_active = false;
     const Id shift_id{ctx.ConstU32(2U)};
     const Id index{ctx.OpShiftRightLogical(ctx.U32[1], offset, shift_id)};
     const Id pointer = ctx.EmitSharedMemoryAccess(ctx.shared_u32, ctx.shared_memory_u32, index);
@@ -48,6 +51,7 @@ Id EmitLoadSharedU32(EmitContext& ctx, Id offset) {
 }
 
 Id EmitLoadSharedU64(EmitContext& ctx, Id offset) {
+    ctx.lds_fence_active = false;
     const Id shift_id{ctx.ConstU32(3U)};
     const Id index{ctx.OpShiftRightLogical(ctx.U32[1], offset, shift_id)};
     const Id pointer = ctx.EmitSharedMemoryAccess(ctx.shared_u64, ctx.shared_memory_u64, index);
@@ -58,27 +62,42 @@ void EmitWriteSharedU16(EmitContext& ctx, Id offset, Id value) {
     const Id shift{ctx.ConstU32(1U)};
     const Id index{ctx.OpShiftRightLogical(ctx.U32[1], offset, shift)};
     const Id pointer = ctx.EmitSharedMemoryAccess(ctx.shared_u16, ctx.shared_memory_u16, index);
-    LdsFence(ctx);
+    if (!ctx.skip_leading_lds_fence) {
+        LdsFence(ctx);
+    }
     ctx.OpStore(pointer, value);
-    LdsFence(ctx);
+    ctx.lds_fence_active = false;
+    if (!ctx.skip_trailing_lds_fence) {
+        LdsFence(ctx);
+    }
 }
 
 void EmitWriteSharedU32(EmitContext& ctx, Id offset, Id value) {
     const Id shift{ctx.ConstU32(2U)};
     const Id index{ctx.OpShiftRightLogical(ctx.U32[1], offset, shift)};
     const Id pointer = ctx.EmitSharedMemoryAccess(ctx.shared_u32, ctx.shared_memory_u32, index);
-    LdsFence(ctx);
+    if (!ctx.skip_leading_lds_fence) {
+        LdsFence(ctx);
+    }
     ctx.OpStore(pointer, value);
-    LdsFence(ctx);
+    ctx.lds_fence_active = false;
+    if (!ctx.skip_trailing_lds_fence) {
+        LdsFence(ctx);
+    }
 }
 
 void EmitWriteSharedU64(EmitContext& ctx, Id offset, Id value) {
     const Id shift{ctx.ConstU32(3U)};
     const Id index{ctx.OpShiftRightLogical(ctx.U32[1], offset, shift)};
     const Id pointer = ctx.EmitSharedMemoryAccess(ctx.shared_u64, ctx.shared_memory_u64, index);
-    LdsFence(ctx);
+    if (!ctx.skip_leading_lds_fence) {
+        LdsFence(ctx);
+    }
     ctx.OpStore(pointer, value);
-    LdsFence(ctx);
+    ctx.lds_fence_active = false;
+    if (!ctx.skip_trailing_lds_fence) {
+        LdsFence(ctx);
+    }
 }
 
 } // namespace Shader::Backend::SPIRV

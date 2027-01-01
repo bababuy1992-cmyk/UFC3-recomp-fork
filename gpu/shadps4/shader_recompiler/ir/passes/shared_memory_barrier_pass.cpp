@@ -114,6 +114,12 @@ static NodeSet FindDivergentLoops(const IR::AbstractSyntaxList& syntax_list) {
 
 static constexpr u32 GcnSubgroupSize = 64;
 
+static bool IsAnyBarrier(const IR::Inst& inst) {
+    const IR::Opcode opcode = inst.GetOpcode();
+    return opcode == IR::Opcode::Barrier || opcode == IR::Opcode::WorkgroupMemoryBarrier ||
+           opcode == IR::Opcode::DeviceMemoryBarrier;
+}
+
 // ufc4 (Intel, mancelli's 8034718c): barriers between the shared memory writes and reads of a
 // block (WorkgroupMemoryBarrier: a subgroup-scope control barrier with shared memory semantics
 // when Profile::lds_divergent_barriers is on). GCN runs lockstep LDS algorithms (scans,
@@ -122,7 +128,13 @@ static constexpr u32 GcnSubgroupSize = 64;
 static void EmitMemoryBarrierInBlock(IR::Block* block) {
     enum class Last : u32 { None, Read, Write };
     Last last{};
+    bool had_write = false;
     for (IR::Inst& inst : block->Instructions()) {
+        if (IsAnyBarrier(inst)) {
+            last = Last::None;
+            had_write = false;
+            continue;
+        }
         const bool is_read = IsLoadShared(inst);
         const bool is_write = IsWriteShared(inst);
         if (!is_read && !is_write) {
@@ -131,11 +143,17 @@ static void EmitMemoryBarrierInBlock(IR::Block* block) {
         if ((is_read && last == Last::Write) || (is_write && last == Last::Read)) {
             IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
             ir.WorkgroupMemoryBarrier();
+            if (is_read) {
+                had_write = false;
+            }
         }
+        had_write |= is_write;
         last = is_write ? Last::Write : Last::Read;
     }
-    if (last != Last::None) {
-        IR::IREmitter ir{*block, --block->end()};
+    if (had_write) {
+        // Structured blocks carry no terminator instruction inside Instructions(), so block->end()
+        // inserts after the trailing write rather than before the last instruction.
+        IR::IREmitter ir{*block, block->end()};
         ir.WorkgroupMemoryBarrier();
     }
 }
@@ -196,51 +214,50 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
     const u32 shared_memory_size = cs_info.shared_memory_size;
     const u32 threadgroup_size =
         cs_info.workgroup_size[0] * cs_info.workgroup_size[1] * cs_info.workgroup_size[2];
+    // The compiler can only omit barriers when the local workgroup size is the same as the HW
+    // subgroup.
+    if (shared_memory_size != 0 && threadgroup_size == GcnSubgroupSize &&
+        profile.needs_lds_barriers) {
+        using Type = IR::AbstractSyntaxNode::Type;
+        u32 divergence_depth{};
+        NodeSet divergence_end;
+        const NodeSet divergent_loops = FindDivergentLoops(program.syntax_list);
+        for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+            if (node.type == Type::EndIf) {
+                if (divergence_end.contains(node.data.end_if.merge)) {
+                    --divergence_depth;
+                }
+                continue;
+            }
+            // Check if branch depth is zero, we don't want to insert barrier in potentially
+            // divergent code.
+            if (node.type == Type::If) {
+                EmitBarrierInMergeBlock(node.data, divergence_end, divergence_depth);
+                continue;
+            }
+            if (node.type == Type::Loop && divergent_loops.contains(node.data.loop.merge)) {
+                ++divergence_depth;
+                continue;
+            }
+            if (node.type == Type::Repeat && divergent_loops.contains(node.data.repeat.merge)) {
+                ASSERT(divergence_depth > 0);
+                --divergence_depth;
+                if (divergence_depth == 0) {
+                    EmitBarrierAtBlockStart(node.data.repeat.merge);
+                }
+                continue;
+            }
+            if (node.type == Type::Block && divergence_depth == 0) {
+                EmitBarrierInBlock(node.data.block);
+            }
+        }
+    }
     if (profile.lds_divergent_barriers && shared_memory_size != 0 && threadgroup_size > 1) {
         const NodeSet divergent_blocks = CollectDivergentBlocks(program);
         for (IR::Block* block : program.blocks) {
             if (divergent_blocks.contains(block)) {
                 EmitMemoryBarrierInBlock(block);
             }
-        }
-    }
-    // The compiler can only omit barriers when the local workgroup size is the same as the HW
-    // subgroup.
-    if (shared_memory_size == 0 || threadgroup_size != GcnSubgroupSize ||
-        !profile.needs_lds_barriers) {
-        return;
-    }
-    using Type = IR::AbstractSyntaxNode::Type;
-    u32 divergence_depth{};
-    NodeSet divergence_end;
-    const NodeSet divergent_loops = FindDivergentLoops(program.syntax_list);
-    for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
-        if (node.type == Type::EndIf) {
-            if (divergence_end.contains(node.data.end_if.merge)) {
-                --divergence_depth;
-            }
-            continue;
-        }
-        // Check if branch depth is zero, we don't want to insert barrier in potentially divergent
-        // code.
-        if (node.type == Type::If) {
-            EmitBarrierInMergeBlock(node.data, divergence_end, divergence_depth);
-            continue;
-        }
-        if (node.type == Type::Loop && divergent_loops.contains(node.data.loop.merge)) {
-            ++divergence_depth;
-            continue;
-        }
-        if (node.type == Type::Repeat && divergent_loops.contains(node.data.repeat.merge)) {
-            ASSERT(divergence_depth > 0);
-            --divergence_depth;
-            if (divergence_depth == 0) {
-                EmitBarrierAtBlockStart(node.data.repeat.merge);
-            }
-            continue;
-        }
-        if (node.type == Type::Block && divergence_depth == 0) {
-            EmitBarrierInBlock(node.data.block);
         }
     }
 }

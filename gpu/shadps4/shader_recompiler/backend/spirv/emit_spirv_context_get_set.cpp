@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include "common/assert.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
@@ -232,16 +233,44 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
     case IR::Attribute::LocalInvocationId:
         if (ctx.profile.flatten_compute_workgroups) {
             // ufc4 (Intel): the 3D id of a flattened (1D) workgroup, in GCN's order.
+            // Use shifts/masks/zeros for power-of-2 and unit dimensions instead of slow UDiv/UMod.
             const auto& size = ctx.runtime_info.hw.cs.workgroup_size;
+            const auto umod_pow2 = [&](Id val, u32 divisor) -> Id {
+                if (divisor <= 1) {
+                    return ctx.u32_zero_value;
+                }
+                if (std::has_single_bit(divisor)) {
+                    return ctx.OpBitwiseAnd(ctx.U32[1], val, ctx.ConstU32(divisor - 1));
+                }
+                return ctx.OpUMod(ctx.U32[1], val, ctx.ConstU32(divisor));
+            };
+            const auto udiv_pow2 = [&](Id val, u32 divisor) -> Id {
+                if (divisor <= 1) {
+                    return val;
+                }
+                if (std::has_single_bit(divisor)) {
+                    return ctx.OpShiftRightLogical(
+                        ctx.U32[1], val, ctx.ConstU32(static_cast<u32>(std::countr_zero(divisor))));
+                }
+                return ctx.OpUDiv(ctx.U32[1], val, ctx.ConstU32(divisor));
+            };
+            if (comp == 0 && size[0] <= 1) {
+                return ctx.u32_zero_value;
+            }
+            if (comp == 1 && size[1] <= 1) {
+                return ctx.u32_zero_value;
+            }
+            if (comp >= 2 && size[2] <= 1) {
+                return ctx.u32_zero_value;
+            }
             const Id index = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
             switch (comp) {
             case 0:
-                return ctx.OpUMod(ctx.U32[1], index, ctx.ConstU32(size[0]));
+                return umod_pow2(index, size[0]);
             case 1:
-                return ctx.OpUMod(ctx.U32[1], ctx.OpUDiv(ctx.U32[1], index, ctx.ConstU32(size[0])),
-                                  ctx.ConstU32(size[1]));
+                return umod_pow2(udiv_pow2(index, size[0]), size[1]);
             default:
-                return ctx.OpUDiv(ctx.U32[1], index, ctx.ConstU32(size[0] * size[1]));
+                return udiv_pow2(index, size[0] * size[1]);
             }
         }
         return ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.local_invocation_id),

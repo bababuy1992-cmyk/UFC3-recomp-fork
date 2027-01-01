@@ -369,6 +369,9 @@ public:
     boost::container::small_vector<TextureDefinition, 8> images;
     boost::container::small_vector<Id, 4> samplers;
     std::unordered_map<u32, Id> first_to_last_label_map;
+    bool lds_fence_active{};
+    bool skip_leading_lds_fence{};
+    bool skip_trailing_lds_fence{};
 
     size_t flatbuf_index{};
     size_t bda_pagetable_index{};

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#include <iterator>
 #include <span>
 #include <type_traits>
 #include <unordered_map>
@@ -191,17 +192,69 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
             }
             const auto reset = resets.find(node.data.block);
             bool reset_done = reset == resets.end();
-            for (IR::Inst& inst : node.data.block->Instructions()) {
+            ctx.lds_fence_active = false;
+            ctx.skip_leading_lds_fence = false;
+            ctx.skip_trailing_lds_fence = false;
+            bool in_lds_write_burst = false;
+            const auto is_write_shared = [](IR::Opcode op) {
+                return op == IR::Opcode::WriteSharedU16 || op == IR::Opcode::WriteSharedU32 ||
+                       op == IR::Opcode::WriteSharedU64;
+            };
+            const auto is_lds_read_or_atomic = [](IR::Opcode op) {
+                return op == IR::Opcode::LoadSharedU16 || op == IR::Opcode::LoadSharedU32 ||
+                       op == IR::Opcode::LoadSharedU64 ||
+                       (op >= IR::Opcode::SharedAtomicIAdd32 &&
+                        op <= IR::Opcode::SharedAtomicCmpSwap64);
+            };
+            const auto is_wg_barrier = [&](IR::Opcode op) {
+                return (op == IR::Opcode::Barrier &&
+                        ctx.sw_stage != Shader::SwStage::TessellationControl) ||
+                       op == IR::Opcode::WorkgroupMemoryBarrier ||
+                       op == IR::Opcode::DeviceMemoryBarrier;
+            };
+            auto& insts = node.data.block->Instructions();
+            for (auto it = insts.begin(); it != insts.end(); ++it) {
+                IR::Inst& inst = *it;
+                const auto op = inst.GetOpcode();
                 // Phis must stay first in the block: the reset goes after them.
-                if (!reset_done && inst.GetOpcode() != IR::Opcode::Phi) {
+                if (!reset_done && op != IR::Opcode::Phi) {
                     ctx.OpStore(reset->second, ctx.u32_zero_value);
                     reset_done = true;
                 }
+                if (is_lds_read_or_atomic(op)) {
+                    ctx.lds_fence_active = false;
+                    in_lds_write_burst = false;
+                } else if (is_wg_barrier(op)) {
+                    in_lds_write_burst = false;
+                }
+                ctx.skip_leading_lds_fence = false;
+                ctx.skip_trailing_lds_fence = false;
+                if (is_write_shared(op)) {
+                    // Emit at most one leading WorkgroupMemory fence for a burst of WriteShared
+                    // ops (no LDS read/atomic or barrier between them). Omit the trailing fence
+                    // when another WriteShared or a WorkgroupMemory barrier follows before any
+                    // LDS read/atomic.
+                    ctx.skip_leading_lds_fence = in_lds_write_burst;
+                    for (auto next = std::next(it); next != insts.end(); ++next) {
+                        const auto next_op = next->GetOpcode();
+                        if (is_write_shared(next_op) || is_wg_barrier(next_op)) {
+                            ctx.skip_trailing_lds_fence = true;
+                            break;
+                        }
+                        if (is_lds_read_or_atomic(next_op)) {
+                            break;
+                        }
+                    }
+                    in_lds_write_burst = true;
+                }
                 EmitInst(ctx, &inst);
+                ctx.skip_leading_lds_fence = false;
+                ctx.skip_trailing_lds_fence = false;
             }
             if (!reset_done) {
                 ctx.OpStore(reset->second, ctx.u32_zero_value);
             }
+            ctx.lds_fence_active = false;
             ctx.first_to_last_label_map[label.value] = ctx.last_label;
             break;
         }
@@ -494,10 +547,11 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
         }
         // ufc3 (UFC-89, upstream #5264): DEPTH_BEFORE_SHADER is authoritative for early depth
-        // testing (radeonsi; Z_ORDER is a hint). Upstream asserts on a depth-exporting shader;
-        // here such a shader keeps late tests. Off by default (BB_BP5264=1).
+        // testing (radeonsi; Z_ORDER is a hint). A depth-exporting shader, a shader that
+        // discards, or alpha-to-mask keeps late tests.
         if (ctx.runtime_info.hw.fs.depth_before_shader &&
-            !info.stores.GetAny(IR::Attribute::Depth)) {
+            !info.stores.GetAny(IR::Attribute::Depth) && !info.has_discard &&
+            !ctx.runtime_info.hw.fs.alpha_to_mask) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
         }
         break;
@@ -549,42 +603,54 @@ void SetupDenormFlushMode(EmitContext& ctx, const Profile& profile, const Runtim
     }
 
     if (fp16_64_denorm_mode == AmdGpu::FpDenormMode::InOutFlush) {
-        if (profile.support_fp16_denorm_flush) {
-            ctx.AddCapability(spv::Capability::DenormFlushToZero);
-            ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormFlushToZero, 16U);
-        } else {
-            static std::once_flag logged;
-            std::call_once(logged, [] {
-                LOG_WARNING(Render_Vulkan, "Float16 denorm flushing is not supported by the GPU");
-            });
+        if (ctx.info.uses_fp16) {
+            if (profile.support_fp16_denorm_flush) {
+                ctx.AddCapability(spv::Capability::DenormFlushToZero);
+                ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormFlushToZero, 16U);
+            } else {
+                static std::once_flag logged;
+                std::call_once(logged, [] {
+                    LOG_WARNING(Render_Vulkan,
+                                "Float16 denorm flushing is not supported by the GPU");
+                });
+            }
         }
-        if (profile.support_fp64_denorm_flush) {
-            ctx.AddCapability(spv::Capability::DenormFlushToZero);
-            ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormFlushToZero, 64U);
-        } else {
-            static std::once_flag logged;
-            std::call_once(logged, [] {
-                LOG_WARNING(Render_Vulkan, "Float64 denorm flushing is not supported by the GPU");
-            });
+        if (ctx.info.uses_fp64) {
+            if (profile.support_fp64_denorm_flush) {
+                ctx.AddCapability(spv::Capability::DenormFlushToZero);
+                ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormFlushToZero, 64U);
+            } else {
+                static std::once_flag logged;
+                std::call_once(logged, [] {
+                    LOG_WARNING(Render_Vulkan,
+                                "Float64 denorm flushing is not supported by the GPU");
+                });
+            }
         }
     } else if (fp16_64_denorm_mode == AmdGpu::FpDenormMode::InOutAllow) {
-        if (profile.support_fp16_denorm_preserve) {
-            ctx.AddCapability(spv::Capability::DenormPreserve);
-            ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormPreserve, 16U);
-        } else {
-            static std::once_flag logged;
-            std::call_once(logged, [] {
-                LOG_WARNING(Render_Vulkan, "Float16 denorm preserving is not supported by the GPU");
-            });
+        if (ctx.info.uses_fp16) {
+            if (profile.support_fp16_denorm_preserve) {
+                ctx.AddCapability(spv::Capability::DenormPreserve);
+                ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormPreserve, 16U);
+            } else {
+                static std::once_flag logged;
+                std::call_once(logged, [] {
+                    LOG_WARNING(Render_Vulkan,
+                                "Float16 denorm preserving is not supported by the GPU");
+                });
+            }
         }
-        if (profile.support_fp64_denorm_preserve) {
-            ctx.AddCapability(spv::Capability::DenormPreserve);
-            ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormPreserve, 64U);
-        } else {
-            static std::once_flag logged;
-            std::call_once(logged, [] {
-                LOG_WARNING(Render_Vulkan, "Float64 denorm preserving is not supported by the GPU");
-            });
+        if (ctx.info.uses_fp64) {
+            if (profile.support_fp64_denorm_preserve) {
+                ctx.AddCapability(spv::Capability::DenormPreserve);
+                ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormPreserve, 64U);
+            } else {
+                static std::once_flag logged;
+                std::call_once(logged, [] {
+                    LOG_WARNING(Render_Vulkan,
+                                "Float64 denorm preserving is not supported by the GPU");
+                });
+            }
         }
     } else {
         LOG_WARNING(Render_Vulkan, "Unknown Float16/64 denorm mode {}", u32(fp16_64_denorm_mode));
@@ -655,13 +721,16 @@ void SetupRoundingMode(EmitContext& ctx, const Profile& profile, const RuntimeIn
 
 void SetupInfNanPreserveMode(EmitContext& ctx, const Profile& profile,
                              const RuntimeInfo& runtime_info, Id main_func) {
-    if (profile.support_fp16_signed_zero_inf_nan_preserve ||
-        profile.support_fp32_signed_zero_inf_nan_preserve ||
-        profile.support_fp64_signed_zero_inf_nan_preserve) {
+    const bool emit_fp32 = profile.support_fp32_signed_zero_inf_nan_preserve;
+    const bool emit_fp16 =
+        ctx.info.uses_fp16 && profile.support_fp16_signed_zero_inf_nan_preserve;
+    const bool emit_fp64 =
+        ctx.info.uses_fp64 && profile.support_fp64_signed_zero_inf_nan_preserve;
+    if (emit_fp16 || emit_fp32 || emit_fp64) {
         ctx.AddCapability(spv::Capability::SignedZeroInfNanPreserve);
     }
 
-    if (profile.support_fp32_signed_zero_inf_nan_preserve) {
+    if (emit_fp32) {
         ctx.AddExecutionMode(main_func, spv::ExecutionMode::SignedZeroInfNanPreserve, 32U);
     } else {
         static std::once_flag logged;
@@ -671,7 +740,7 @@ void SetupInfNanPreserveMode(EmitContext& ctx, const Profile& profile,
         });
     }
     if (ctx.info.uses_fp16) {
-        if (profile.support_fp16_signed_zero_inf_nan_preserve) {
+        if (emit_fp16) {
             ctx.AddExecutionMode(main_func, spv::ExecutionMode::SignedZeroInfNanPreserve, 16U);
         } else {
             static std::once_flag logged;
@@ -683,7 +752,7 @@ void SetupInfNanPreserveMode(EmitContext& ctx, const Profile& profile,
         }
     }
     if (ctx.info.uses_fp64) {
-        if (profile.support_fp64_signed_zero_inf_nan_preserve) {
+        if (emit_fp64) {
             ctx.AddExecutionMode(main_func, spv::ExecutionMode::SignedZeroInfNanPreserve, 64U);
         } else {
             static std::once_flag logged;

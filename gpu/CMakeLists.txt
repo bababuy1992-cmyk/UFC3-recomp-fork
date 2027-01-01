@@ -71,7 +71,12 @@ if (NOT WIN32)
     pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
 endif()
 find_package(miniz REQUIRED)
-find_package(Zydis REQUIRED)
+# Some distributions ship Zydis with a pkg-config file only and no CMake package config.
+find_package(Zydis CONFIG QUIET)
+if(NOT TARGET Zydis::Zydis)
+    pkg_check_modules(ZYDIS REQUIRED IMPORTED_TARGET zydis)
+    add_library(Zydis::Zydis ALIAS PkgConfig::ZYDIS)
+endif()
 find_program(GLSLANG_COMPILER NAMES glslang glslangValidator REQUIRED)
 
 set(SIRIT_USE_SYSTEM_SPIRV_HEADERS OFF CACHE BOOL "" FORCE)

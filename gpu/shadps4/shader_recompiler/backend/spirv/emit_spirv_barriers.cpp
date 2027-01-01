@@ -31,6 +31,9 @@ void EmitBarrier(EmitContext& ctx) {
     ctx.OpControlBarrier(ctx.ConstU32(static_cast<u32>(execution)),
                          ctx.ConstU32(static_cast<u32>(memory)),
                          ctx.ConstU32(static_cast<u32>(memory_semantics)));
+    if (ctx.sw_stage != Shader::SwStage::TessellationControl) {
+        ctx.lds_fence_active = true;
+    }
 }
 
 void EmitWorkgroupMemoryBarrier(EmitContext& ctx) {
@@ -45,13 +48,16 @@ void EmitWorkgroupMemoryBarrier(EmitContext& ctx) {
         ctx.OpControlBarrier(ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup)),
                              ctx.ConstU32(static_cast<u32>(spv::Scope::Workgroup)),
                              ctx.ConstU32(static_cast<u32>(semantics)));
+        ctx.lds_fence_active = true;
         return;
     }
     MemoryBarrier(ctx, spv::Scope::Workgroup);
+    ctx.lds_fence_active = true;
 }
 
 void EmitDeviceMemoryBarrier(EmitContext& ctx) {
     MemoryBarrier(ctx, spv::Scope::Device);
+    ctx.lds_fence_active = true;
 }
 
 } // namespace Shader::Backend::SPIRV
