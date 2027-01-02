@@ -36,11 +36,15 @@ install -m755 out/gpu/libbbgpu.so "$stage/bin/gpu/"
 strip --strip-debug "$stage/bin/sacredfire" "$stage/bin/bb-gpu-capabilities" "$stage/bin/gpu/libbbgpu.so"
 cp -L "$work/sdl-build/libSDL3.so.0" "$stage/bin/lib/"
 ldd out/sacredfire out/gpu/libbbgpu.so > "$work/ldd.txt"
-for lib in libfmt.so libminiz.so libxxhash.so libZycore.so libZydis.so libstdc++.so.6 libgcc_s.so.1; do
+for lib in libfmt.so libminiz.so libxxhash.so libZydis.so libstdc++.so.6 libgcc_s.so.1; do
     path=$(awk -v l="$lib" 'index($1, l) == 1 && !found {print $3; found = 1}' "$work/ldd.txt")
     [[ -n $path ]] || { echo "package-linux: $lib not found" >&2; exit 1; }
     cp -L "$path" "$stage/bin/lib/$(basename "$path")"
 done
+# Some distributions (Fedora) link Zycore statically into Zydis; ship it only when it is a
+# separate runtime dependency.
+zycore=$(awk -v l=libZycore.so 'index($1, l) == 1 && !found {print $3; found = 1}' "$work/ldd.txt")
+if [[ -n $zycore ]]; then cp -L "$zycore" "$stage/bin/lib/"; fi
 # Relative library paths (no build-machine path in the package).
 set_rpath '$ORIGIN/gpu:$ORIGIN/lib' "$stage/bin/sacredfire"
 set_rpath '$ORIGIN/lib' "$stage/bin/bb-gpu-capabilities"
