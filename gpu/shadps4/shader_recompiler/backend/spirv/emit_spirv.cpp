@@ -164,6 +164,14 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
 // from zero. BB_SHADER_LOOP_GUARD=0 turns it off (LoopGuardEnabled, below).
 constexpr u32 kLoopGuardLimit = 65536;
 
+bool LdsBatchingEnabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BB_LDS_BATCH");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 void Traverse(EmitContext& ctx, const IR::Program& program) {
     IR::Block* current_block{};
     // One counter per loop: declared in the first block (SPIR-V wants Function variables there),
@@ -195,6 +203,7 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
             ctx.lds_fence_active = false;
             ctx.skip_leading_lds_fence = false;
             ctx.skip_trailing_lds_fence = false;
+            const bool lds_batching = LdsBatchingEnabled();
             bool in_lds_write_burst = false;
             const auto is_write_shared = [](IR::Opcode op) {
                 return op == IR::Opcode::WriteSharedU16 || op == IR::Opcode::WriteSharedU32 ||
@@ -229,11 +238,11 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
                 }
                 ctx.skip_leading_lds_fence = false;
                 ctx.skip_trailing_lds_fence = false;
-                if (is_write_shared(op)) {
+                if (is_write_shared(op) && lds_batching) {
                     // Emit at most one leading WorkgroupMemory fence for a burst of WriteShared
                     // ops (no LDS read/atomic or barrier between them). Omit the trailing fence
                     // when another WriteShared or a WorkgroupMemory barrier follows before any
-                    // LDS read/atomic.
+                    // LDS read/atomic. BB_LDS_BATCH=0 turns this coalescing off.
                     ctx.skip_leading_lds_fence = in_lds_write_burst;
                     for (auto next = std::next(it); next != insts.end(); ++next) {
                         const auto next_op = next->GetOpcode();

@@ -218,8 +218,9 @@ if (WIN32)
     target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm onecore)
 else()
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
-    # shim/glibc_compat.cpp: acosf/sqrtf bound to their pre-2.43 versions (portable releases).
-    target_link_options(bbgpu PRIVATE -Wl,--wrap=acosf -Wl,--wrap=sqrtf)
+    # shim/glibc_compat.cpp: float math bound to its pre-2.43 versions (portable releases).
+    target_link_options(bbgpu PRIVATE -Wl,--wrap=acosf -Wl,--wrap=asinf -Wl,--wrap=atan2f
+        -Wl,--wrap=log10f -Wl,--wrap=sqrtf)
     set_source_files_properties(shim/glibc_compat.cpp PROPERTIES COMPILE_OPTIONS "-fno-lto")
 endif()
 

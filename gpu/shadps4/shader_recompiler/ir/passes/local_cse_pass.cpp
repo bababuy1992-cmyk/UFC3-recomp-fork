@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <utility>
@@ -208,6 +209,14 @@ bool IsU32Const(const IR::Value& v, u32 target) noexcept {
 } // namespace
 
 void LocalCsePass(IR::Program& program) {
+    // BB_LOCAL_CSE=0 turns the pass off for bisecting a driver/shader regression.
+    static const bool enabled = [] {
+        const char* e = std::getenv("BB_LOCAL_CSE");
+        return !(e && e[0] == '0');
+    }();
+    if (!enabled) {
+        return;
+    }
     std::unordered_map<InstKey, IR::Inst*, InstKeyHash> table;
     for (IR::Block* block : program.post_order_blocks) {
         table.clear();
